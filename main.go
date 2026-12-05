@@ -46,11 +46,21 @@ func main() {
 		fmt.Fprintf(os.Stderr, "\n")
 		fmt.Fprintf(os.Stderr, "\t\tRun the agent, listening on the UNIX socket at PATH.\n")
 		fmt.Fprintf(os.Stderr, "\n")
+		fmt.Fprintf(os.Stderr, "\tyubikey-agent -l PATH -slots 82,9a\n")
+		fmt.Fprintf(os.Stderr, "\n")
+		fmt.Fprintf(os.Stderr, "\t\tServe the keys in the given PIV slots, in order (default: 9a).\n")
+		fmt.Fprintf(os.Stderr, "\n")
+		fmt.Fprintf(os.Stderr, "\tyubikey-agent -add-key 82\n")
+		fmt.Fprintf(os.Stderr, "\n")
+		fmt.Fprintf(os.Stderr, "\t\tGenerate a new ECDSA P-384 SSH key in an empty slot of an already set up YubiKey.\n")
+		fmt.Fprintf(os.Stderr, "\n")
 	}
 
 	socketPath := flag.String("l", "", "agent: path of the UNIX socket to listen on")
 	resetFlag := flag.Bool("really-delete-all-piv-keys", false, "setup: reset the PIV applet")
 	setupFlag := flag.Bool("setup", false, "setup: configure a new YubiKey")
+	slotsFlag := flag.String("slots", "9a", "agent: comma-separated PIV slots to serve keys from, in order")
+	addKeyFlag := flag.String("add-key", "", "generate a new ECDSA P-384 key in the given empty slot (e.g. 82)")
 	flag.Parse()
 
 	if flag.NArg() > 0 {
@@ -65,23 +75,34 @@ func main() {
 			runReset(yk)
 		}
 		runSetup(yk)
+	} else if *addKeyFlag != "" {
+		log.SetFlags(0)
+		slot, err := parseSlot(*addKeyFlag)
+		if err != nil {
+			log.Fatalln(err)
+		}
+		runAddKey(connectForSetup(), slot)
 	} else {
 		if *socketPath == "" {
 			flag.Usage()
 			os.Exit(1)
 		}
-		runAgent(*socketPath)
+		slots, err := parseSlots(*slotsFlag)
+		if err != nil {
+			log.Fatalln(err)
+		}
+		runAgent(*socketPath, slots)
 	}
 }
 
-func runAgent(socketPath string) {
+func runAgent(socketPath string, slots []piv.Slot) {
 	if terminal.IsTerminal(int(os.Stdin.Fd())) {
 		log.Println("Warning: yubikey-agent is meant to run as a background daemon.")
 		log.Println("Running multiple instances is likely to lead to conflicts.")
 		log.Println("Consider using the launchd or systemd services.")
 	}
 
-	a := &Agent{}
+	a := &Agent{slots: slots}
 
 	c := make(chan os.Signal)
 	signal.Notify(c, syscall.SIGHUP)
@@ -121,6 +142,7 @@ type Agent struct {
 	mu     sync.Mutex
 	yk     *piv.YubiKey
 	serial uint32
+	slots  []piv.Slot
 
 	// touchNotification is armed by Sign to show a notification if waiting for
 	// more than a few seconds for the touch operation. It is paused and reset
@@ -231,15 +253,21 @@ func (a *Agent) List() ([]*agent.Key, error) {
 	}
 	defer a.maybeReleaseYK()
 
-	pk, err := getPublicKey(a.yk, piv.SlotAuthentication)
-	if err != nil {
-		return nil, err
+	var keys []*agent.Key
+	for _, slot := range a.slots {
+		pk, err := getPublicKey(a.yk, slot)
+		if errors.Is(err, piv.ErrNotFound) {
+			continue
+		} else if err != nil {
+			return nil, err
+		}
+		keys = append(keys, &agent.Key{
+			Format:  pk.Type(),
+			Blob:    pk.Marshal(),
+			Comment: fmt.Sprintf("YubiKey #%d PIV Slot %x", a.serial, slot.Key),
+		})
 	}
-	return []*agent.Key{{
-		Format:  pk.Type(),
-		Blob:    pk.Marshal(),
-		Comment: fmt.Sprintf("YubiKey #%d PIV Slot 9a", a.serial),
-	}}, nil
+	return keys, nil
 }
 
 func getPublicKey(yk *piv.YubiKey, slot piv.Slot) (ssh.PublicKey, error) {
@@ -272,23 +300,29 @@ func (a *Agent) Signers() ([]ssh.Signer, error) {
 }
 
 func (a *Agent) signers() ([]ssh.Signer, error) {
-	pk, err := getPublicKey(a.yk, piv.SlotAuthentication)
-	if err != nil {
-		return nil, err
+	var signers []ssh.Signer
+	for _, slot := range a.slots {
+		pk, err := getPublicKey(a.yk, slot)
+		if errors.Is(err, piv.ErrNotFound) {
+			continue
+		} else if err != nil {
+			return nil, err
+		}
+		priv, err := a.yk.PrivateKey(
+			slot,
+			pk.(ssh.CryptoPublicKey).CryptoPublicKey(),
+			piv.KeyAuth{PINPrompt: a.getPIN},
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to prepare private key for slot %x: %w", slot.Key, err)
+		}
+		s, err := ssh.NewSignerFromKey(priv)
+		if err != nil {
+			return nil, fmt.Errorf("failed to prepare signer for slot %x: %w", slot.Key, err)
+		}
+		signers = append(signers, s)
 	}
-	priv, err := a.yk.PrivateKey(
-		piv.SlotAuthentication,
-		pk.(ssh.CryptoPublicKey).CryptoPublicKey(),
-		piv.KeyAuth{PINPrompt: a.getPIN},
-	)
-	if err != nil {
-		return nil, fmt.Errorf("failed to prepare private key: %w", err)
-	}
-	s, err := ssh.NewSignerFromKey(priv)
-	if err != nil {
-		return nil, fmt.Errorf("failed to prepare signer: %w", err)
-	}
-	return []ssh.Signer{s}, nil
+	return signers, nil
 }
 
 func (a *Agent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {

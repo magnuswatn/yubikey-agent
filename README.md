@@ -138,6 +138,26 @@ ykman piv access unblock-pin
 
 If the PUK is also entered incorrectly three times, the key is permanently irrecoverable. The YubiKey PIV applet can be reset with `yubikey-agent --setup --really-delete-all-piv-keys`.
 
+### Rotating to a new key (multiple slots)
+
+To replace your key while keeping the old one usable for a while, generate a
+new ECDSA P-384 key in an empty retired slot (`82`-`95`) of an already set up
+YubiKey. Your existing key in slot `9a` is left untouched.
+
+```
+yubikey-agent -add-key 82
+```
+
+Then run the agent with `-slots` (for example in the launchd/systemd service)
+to offer the keys in the given order:
+
+```
+yubikey-agent -l PATH -slots 82,9a
+```
+
+Once the new key is in all the `authorized_keys` files that need it, drop `9a`
+from `-slots`.
+
 ### Manual setup and technical details
 
 `yubikey-agent` only officially supports YubiKeys set up with `yubikey-agent -setup`.
